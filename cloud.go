@@ -11,6 +11,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,8 +28,12 @@ import (
 	"time"
 )
 
+// driveScope: Google-Drive-Berechtigung (nur von dieser App angelegte Dateien), siehe Anmeldung.
+const driveScope = "drive.file"
+
 var cloudKinds = map[string]string{"onedrive": "Microsoft OneDrive", "drive": "Google Drive"}
 var cloudNameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,30}$`)
+var extraNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$`)
 var cloudFolderRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,60}$`)
 
 type CloudTarget struct {
@@ -118,10 +123,26 @@ func (app *App) setStatus(id string, st CloudStatus) {
 func (app *App) rclone(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, app.cfg.RcloneBin, append([]string{"--config", app.rcloneConf()}, args...)...)
 	cmd.Env = os.Environ()
+	setDeathSignal(cmd) // stirbt die GUI (Neustart/Absturz), endet rclone mit – keine verwaisten Uploads
 	if ca := filepath.Join(filepath.Dir(app.cfg.RcloneBin), "cacert.pem"); fileExists(ca) {
 		cmd.Env = append(cmd.Env, "SSL_CERT_FILE="+ca)
 	}
 	return cmd
+}
+
+// Standard-Bandbreitenplan: tagsüber gedrosselt, nachts frei (Anlass 13.12.2026: verwaiste Uploads
+// legten den Internet-Upload stundenlang lahm).
+const defaultCloudBwLimit = "06:00,1M 01:00,off"
+
+func (app *App) cloudBwLimit() string {
+	switch bw := strings.TrimSpace(app.cfg.CloudBwLimit); bw {
+	case "":
+		return defaultCloudBwLimit
+	case "off":
+		return ""
+	default:
+		return bw
+	}
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -212,12 +233,33 @@ func (app *App) cloudSources() []string {
 			out = append(out, e.Name())
 		}
 	}
+	for name, p := range app.cfg.CloudExtraSources {
+		if app.extraSourceOK(name, p) {
+			out = append(out, name)
+		}
+	}
 	sort.Strings(out)
 	return out
 }
 
-// sourcePath: bevorzugt der neueste Schnappschuss (konsistenter Stand), sonst der Live-Ordner.
+// extraSourceOK: Zusatzquelle nur, wenn Name gültig und Ordner unter data_dir existiert.
+func (app *App) extraSourceOK(name, p string) bool {
+	if !extraNameRe.MatchString(name) || !filepath.IsAbs(p) {
+		return false
+	}
+	rel, err := filepath.Rel(app.cfg.DataDir, filepath.Clean(p))
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// sourcePath: Zusatzquellen live; sonst bevorzugt der neueste Schnappschuss (konsistenter Stand), sonst der Live-Ordner.
 func (app *App) sourcePath(name string) string {
+	if p, ok := app.cfg.CloudExtraSources[name]; ok && app.extraSourceOK(name, p) {
+		return filepath.Clean(p)
+	}
 	snaps := snapshots(app.cfg)
 	if len(snaps) > 0 {
 		p := filepath.Join(app.cfg.SnapshotDir, snaps[0].Name, name)
@@ -274,7 +316,18 @@ func (app *App) apiCloudAuthStart(w http.ResponseWriter, r *http.Request, s *ses
 		app.cloud.auth = nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	cmd := app.rclone(ctx, "authorize", req.Kind, "--auth-no-open-browser")
+	authArgs := []string{"authorize", req.Kind}
+	if req.Kind == "drive" {
+		// Nur "drive.file" (Dateien, die diese App selbst anlegt): reicht fuers Backup, ist bei Google nicht
+		// "eingeschraenkt" -> App kann ohne Pruefung veroeffentlicht werden, Anmeldung laeuft nicht nach 7 Tagen ab.
+		blob := map[string]string{"scope": driveScope}
+		if app.cfg.DriveClientID != "" {
+			blob["client_id"], blob["client_secret"] = app.cfg.DriveClientID, app.cfg.DriveClientSecret
+		}
+		b, _ := json.Marshal(blob)
+		authArgs = append(authArgs, base64.RawURLEncoding.EncodeToString(b))
+	}
+	cmd := app.rclone(ctx, append(authArgs, "--auth-no-open-browser")...)
 	stderr, _ := cmd.StderrPipe()
 	stdout, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
@@ -398,7 +451,10 @@ func (app *App) apiCloudAuthFinish(w http.ResponseWriter, r *http.Request, s *se
 	}
 	kv := [][2]string{{"type", a.kind}, {"token", compactJSON(tok)}}
 	if a.kind == "drive" {
-		kv = append(kv, [2]string{"scope", "drive"})
+		kv = append(kv, [2]string{"scope", driveScope})
+		if app.cfg.DriveClientID != "" {
+			kv = append(kv, [2]string{"client_id", app.cfg.DriveClientID}, [2]string{"client_secret", app.cfg.DriveClientSecret})
+		}
 	}
 	if a.kind == "onedrive" {
 		id, typ, err := oneDriveInfo(tok, app)
@@ -674,8 +730,13 @@ func (app *App) cloudRunJobs(id string, maxDur time.Duration) int {
 	return fails
 }
 
+// cloudHardGrace: So lange darf rclone nach --max-duration noch laufende Dateien fertig laden
+// (--cutoff-mode soft), dann wird es beendet. Ohne harte Grenze überzog der Lauf bei gedrosselter
+// Leitung um Stunden und lief ins 7-h-timeout des Quell-Backup-Skripts (Dez. 2026).
+const cloudHardGrace = 10 * time.Minute
+
 func (app *App) cloudRunJob(j CloudJob, maxDur time.Duration) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), maxDur+cloudHardGrace)
 	app.cloud.mu.Lock()
 	app.cloud.running, app.cloud.cancel = j.ID, cancel
 	app.cloud.mu.Unlock()
@@ -705,6 +766,9 @@ func (app *App) cloudRunJob(j CloudJob, maxDur time.Duration) error {
 			"--log-file", cloudLog, "--log-level", "NOTICE", "--stats", "10m", "--stats-log-level", "NOTICE",
 			"--transfers", "4", "--checkers", "8", "--max-duration", fmt.Sprintf("%ds", int(left.Seconds())), "--cutoff-mode", "soft",
 			"--exclude", "#recycle/**", "--exclude", ".recycle/**", "--exclude", ".snapshots/**", "--retries", "3", "--low-level-retries", "10"}
+		if bw := app.cloudBwLimit(); bw != "" {
+			args = append(args, "--bwlimit", bw)
+		}
 		if j.Versions {
 			args = append(args, "--backup-dir", base+"/versionen/"+day+"/"+src)
 		}
@@ -728,6 +792,11 @@ func (app *App) cloudRunJob(j CloudJob, maxDur time.Duration) error {
 				state = "teilweise"
 			}
 			msgs = append(msgs, src+": Zeitfenster erreicht, wird fortgesetzt")
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			if state == "ok" {
+				state = "teilweise"
+			}
+			msgs = append(msgs, src+": Zeitfenster hart beendet, wird fortgesetzt")
 		case ctx.Err() != nil:
 			state = "fehler"
 			msgs = append(msgs, src+": abgebrochen")
@@ -761,20 +830,20 @@ func appendCloudLog(line string) {
 // cloudRunCLI: Aufruf "tnas-backup-gui -cloud-run" aus dem nächtlichen Backup-Skript der Quelle,
 // nachdem die Schnappschüsse angelegt sind. Läuft höchstens cloud_max_hours.
 func (app *App) cloudRunCLI() int {
+	// Kernel-Sperre (flock) statt "Datei existiert": Sie verschwindet von selbst, wenn der Prozess
+	// stirbt oder das NAS ausgeschaltet wird. Anlass 17.12.2026: Nach dem harten Abbruch per
+	// Ausschalten blieb die alte Sperrdatei liegen, der nächste Nachtlauf fiel mit "läuft bereits" aus.
 	lock := filepath.Join(app.cfg.StateDir, "cloud-run.lock")
-	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(lock, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		if fi, e := os.Stat(lock); e == nil && time.Since(fi.ModTime()) > 24*time.Hour {
-			_ = os.Remove(lock)
-			f, err = os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "Cloud-Upload läuft bereits")
-			return 2
-		}
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
-	f.Close()
-	defer os.Remove(lock)
+	defer f.Close()
+	if err := tryLockFile(f); err != nil {
+		fmt.Fprintln(os.Stderr, "Cloud-Upload läuft bereits")
+		return 2
+	}
 	c, err := app.cloudLoad()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

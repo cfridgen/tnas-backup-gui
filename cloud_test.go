@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -12,7 +13,7 @@ func TestRcloneConfRoundtrip(t *testing.T) {
 	if err := app.confSet("od", [][2]string{{"type", "onedrive"}, {"token", `{"a":"b = c"}`}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.confSet("gd", [][2]string{{"type", "drive"}, {"scope", "drive"}}); err != nil {
+	if err := app.confSet("gd", [][2]string{{"type", "drive"}, {"scope", driveScope}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.confSet("od_crypt", [][2]string{{"type", "crypt"}, {"remote", "od:TNAS-verschluesselt"}}); err != nil {
@@ -22,7 +23,7 @@ func TestRcloneConfRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	secs, order := app.confSections()
-	if len(order) != 1 || order[0] != "gd" || secs["gd"][1][1] != "drive" {
+	if len(order) != 1 || order[0] != "gd" || secs["gd"][1][1] != driveScope {
 		t.Fatalf("unerwartet: %v %v", order, secs)
 	}
 	fi, _ := os.Stat(filepath.Join(dir, "rclone.conf"))
@@ -42,5 +43,24 @@ func TestCloudNames(t *testing.T) {
 		if cloudNameRe.MatchString(n) != ok {
 			t.Errorf("%q: erwartet %v", n, ok)
 		}
+	}
+}
+
+func TestCloudExtraSources(t *testing.T) {
+	d := t.TempDir()
+	bd := filepath.Join(d, "OMV-Backup")
+	os.MkdirAll(filepath.Join(bd, "Dokumente"), 0755)
+	os.MkdirAll(filepath.Join(d, "Nur-auf-TNAS"), 0755)
+	c := defaultConfig()
+	app := &App{cfg: &c}
+	app.cfg.DataDir, app.cfg.BackupDir, app.cfg.SnapshotDir = d, bd, filepath.Join(d, ".snapshots")
+	app.cfg.CloudExtraSources = map[string]string{"Nur-auf-TNAS": filepath.Join(d, "Nur-auf-TNAS"),
+		"fehlt": filepath.Join(d, "gibtsnicht"), "aussen": "/etc", "bad name": filepath.Join(d, "Nur-auf-TNAS")}
+	got := strings.Join(app.cloudSources(), ",")
+	if got != "Dokumente,Nur-auf-TNAS" {
+		t.Fatalf("Quellen = %q", got)
+	}
+	if p := app.sourcePath("Nur-auf-TNAS"); p != filepath.Join(d, "Nur-auf-TNAS") {
+		t.Fatalf("sourcePath = %q", p)
 	}
 }

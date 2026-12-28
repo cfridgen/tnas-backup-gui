@@ -23,6 +23,16 @@ type Config struct {
 	SessionHours  int    `json:"session_hours"`
 	RcloneBin     string `json:"rclone_bin"`      // rclone für das Cloud-Backup
 	CloudMaxHours int    `json:"cloud_max_hours"` // höchstens so lange je nächtlichem Cloud-Lauf
+	// zusätzliche Cloud-Quellen außerhalb von backup_dir (Name -> Ordner unter data_dir), z. B.
+	// {"Nur-auf-TNAS": "/mnt/md0/Nur-auf-TNAS"} – werden live (ohne Schnappschuss) hochgeladen
+	CloudExtraSources map[string]string `json:"cloud_extra_sources"`
+	// eigene OAuth-Client-ID für Google Drive (statt der geteilten, oft gedrosselten rclone-ID);
+	// config.json dann nur für root lesbar halten
+	DriveClientID     string `json:"drive_client_id"`
+	DriveClientSecret string `json:"drive_client_secret"`
+	// rclone-Bandbreitenplan für Cloud-Uploads (rclone --bwlimit), schützt den Internet-Upload am Tag.
+	// Standard: 06:00–01:00 höchstens 1 MByte/s (≈ 8 Mbit/s), nachts unbegrenzt. "off" = nie begrenzen.
+	CloudBwLimit string `json:"cloud_bwlimit"`
 }
 
 func defaultConfig() Config {
