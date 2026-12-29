@@ -33,6 +33,9 @@ type Config struct {
 	// rclone-Bandbreitenplan für Cloud-Uploads (rclone --bwlimit), schützt den Internet-Upload am Tag.
 	// Standard: 06:00–01:00 höchstens 1 MByte/s (≈ 8 Mbit/s), nachts unbegrenzt. "off" = nie begrenzen.
 	CloudBwLimit string `json:"cloud_bwlimit"`
+	// Uhrzeit, zu der der nächtliche Cloud-Lauf spätestens fertig ist (HH:MM, leer = nur cloud_max_hours).
+	// Was nicht fertig wird, lädt der nächste Nachtlauf weiter. Standard 06:45 (Leitung tagsüber frei).
+	CloudStopAt string `json:"cloud_stop_at"`
 }
 
 func defaultConfig() Config {
@@ -52,6 +55,7 @@ func defaultConfig() Config {
 		SessionHours:  8,
 		RcloneBin:     "/opt/tnas-backup-gui/rclone",
 		CloudMaxHours: 6,
+		CloudStopAt:   "06:45",
 	}
 }
 

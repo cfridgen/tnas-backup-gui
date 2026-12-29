@@ -735,6 +735,28 @@ func (app *App) cloudRunJobs(id string, maxDur time.Duration) int {
 // Leitung um Stunden und lief ins 7-h-timeout des Quell-Backup-Skripts (Dez. 2026).
 const cloudHardGrace = 10 * time.Minute
 
+// cloudNightWindow: Laufzeit des nächtlichen Cloud-Laufs. Höchstens maxDur und so, dass auch die
+// harte Nachfrist (cloudHardGrace) vor der nächsten Stoppzeit stopAt ("HH:MM") endet. Ungültige oder
+// leere stopAt = nur maxDur.
+func cloudNightWindow(now time.Time, maxDur time.Duration, stopAt string) time.Duration {
+	t, err := time.Parse("15:04", strings.TrimSpace(stopAt))
+	if err != nil {
+		return maxDur
+	}
+	stop := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+	if !stop.After(now) {
+		stop = stop.Add(24 * time.Hour)
+	}
+	left := stop.Sub(now) - cloudHardGrace
+	if left < 0 {
+		left = 0
+	}
+	if left < maxDur {
+		return left
+	}
+	return maxDur
+}
+
 func (app *App) cloudRunJob(j CloudJob, maxDur time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), maxDur+cloudHardGrace)
 	app.cloud.mu.Lock()
@@ -859,7 +881,12 @@ func (app *App) cloudRunCLI() int {
 		fmt.Println("Cloud-Backup: keine aktiven Aufträge")
 		return 0
 	}
-	fails := app.cloudRunJobs("", time.Duration(app.cfg.CloudMaxHours)*time.Hour)
+	maxDur := cloudNightWindow(time.Now(), time.Duration(app.cfg.CloudMaxHours)*time.Hour, app.cfg.CloudStopAt)
+	if maxDur < time.Minute {
+		fmt.Printf("Cloud-Backup: Stoppzeit %s schon erreicht – nächste Nacht\n", app.cfg.CloudStopAt)
+		return 0
+	}
+	fails := app.cloudRunJobs("", maxDur)
 	c, _ = app.cloudLoad()
 	for _, j := range c.Jobs {
 		if st, ok := c.Status[j.ID]; ok && j.Enabled {

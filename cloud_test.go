@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRcloneConfRoundtrip(t *testing.T) {
@@ -62,5 +63,28 @@ func TestCloudExtraSources(t *testing.T) {
 	}
 	if p := app.sourcePath("Nur-auf-TNAS"); p != filepath.Join(d, "Nur-auf-TNAS") {
 		t.Fatalf("sourcePath = %q", p)
+	}
+}
+
+func TestCloudNightWindow(t *testing.T) {
+	loc := time.Local
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 30, h, m, 0, 0, loc) }
+	six := 6 * time.Hour
+	cases := []struct {
+		now  time.Time
+		stop string
+		want time.Duration
+	}{
+		{at(2, 54), "06:45", 3*time.Hour + 41*time.Minute}, // 06:45 − 10 min Nachfrist
+		{at(23, 0), "06:45", six},                          // Stoppzeit weiter weg als max
+		{at(6, 40), "06:45", 0},                            // zu spät gestartet
+		{at(2, 54), "", six},
+		{at(2, 54), "kaputt", six},
+		{at(7, 0), "06:45", six}, // tagsüber von Hand: nächste 06:45 ist morgen
+	}
+	for _, c := range cases {
+		if got := cloudNightWindow(c.now, six, c.stop); got != c.want {
+			t.Errorf("%s stop=%q: %v, erwartet %v", c.now.Format("15:04"), c.stop, got, c.want)
+		}
 	}
 }
